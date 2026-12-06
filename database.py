@@ -648,6 +648,71 @@ class Database:
 
         return cursor.lastrowid
 
+    def get_ai_dashboard_stats(self):
+        """Return scoped AI analytics for the dashboard."""
+        empty = {
+            "total": 0,
+            "analyzed": 0,
+            "average_score": 0.0,
+            "recent": [],
+            "trend": []
+        }
+
+        if not self.can("telemetry.read"):
+            return empty
+
+        ids = [e["id"] for e in self.list_equipment()]
+
+        if not ids:
+            return empty
+
+        placeholders = ",".join("?" for _ in ids)
+
+        rows = self.conn.execute(
+            f"""
+            SELECT h.*, e.code, e.name
+            FROM ai_analysis_history h
+            JOIN equipment e ON e.id = h.equipment_id
+            WHERE h.equipment_id IN ({placeholders})
+            ORDER BY h.id DESC
+            """,
+            ids
+        ).fetchall()
+
+        latest = {}
+        daily = {}
+
+        for row in rows:
+            latest.setdefault(
+                row["equipment_id"], row["prob_score"]
+            )
+
+            day = row["created_at"][:10]
+
+            daily.setdefault(day, []).append(
+                row["prob_score"]
+            )
+
+        trend = [
+            {
+                "date": day,
+                "score": round(
+                    sum(daily[day]) / len(daily[day]), 2
+                )
+            }
+            for day in sorted(daily)[-14:]
+        ]
+
+        return {
+            "total": len(rows),
+            "analyzed": len(latest),
+            "average_score": round(
+                sum(latest.values()) / len(latest), 2
+            ) if latest else 0.0,
+            "recent": [dict(row) for row in rows[:6]],
+            "trend": trend
+        }
+
     def get_ai_history(self, eid, limit=50):
         """Return AI analysis history within the user's access scope."""
         self.require("telemetry.read")
