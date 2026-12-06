@@ -273,3 +273,64 @@ D⁺ и D⁻ → коэффициент близости C = D⁻ / (D⁺ + D⁻
 (нормальная работа, дрейф к границе, выход за предел, всплески, критический
 рост) — результат ИИ, матрица рисков и TOPSIS меняются на глазах.
 Измерение можно добавить и вручную кнопкой «Өлшем қосу».
+
+---
+
+## Docker and Automated Testing
+
+The project supports an isolated Linux testing environment
+using Docker and Docker Compose.
+
+### Requirements
+
+- Docker Engine or Docker Desktop
+- Docker Compose
+
+### Build the Docker image
+
+```bash
+docker compose build
+```
+
+### Run automated tests
+
+```bash
+docker compose up --abort-on-container-exit --exit-code-from tests
+```
+
+### View test logs
+
+```bash
+docker compose logs tests
+```
+
+### Remove test containers
+
+```bash
+docker compose down
+```
+
+### Run tests locally
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
+
+### Continuous Integration
+
+GitHub Actions automatically builds the Docker image
+and executes automated tests on pushes and pull requests.
+
+The test suite covers:
+
+- Artificial intelligence and telemetry analysis
+- Risk assessment and TOPSIS
+- Authentication and password hashing
+- SQLite persistence and data isolation
+- Role-based access control
+- PDF and Excel reports
+
+Docker is used for headless automated testing.
+The PySide6 desktop interface runs natively.
+

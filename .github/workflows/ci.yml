@@ -1,0 +1,36 @@
+name: InfraWatch AI 360 CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  automated-tests:
+    name: Docker Build and Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose
+        run: docker compose config --quiet
+
+      - name: Build Docker image
+        run: docker compose build
+
+      - name: Run automated tests
+        run: docker compose up --abort-on-container-exit --exit-code-from tests
+
+      - name: Show container logs
+        if: always()
+        run: docker compose logs --no-color
+
+      - name: Clean up containers
+        if: always()
+        run: docker compose down --remove-orphans
