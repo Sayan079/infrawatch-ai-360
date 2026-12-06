@@ -86,6 +86,28 @@ CREATE TABLE IF NOT EXISTS telemetry (
     pressure      REAL NOT NULL,
     temperature   REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_analysis_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipment_id INTEGER NOT NULL
+        REFERENCES equipment(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    prob_score INTEGER NOT NULL
+        CHECK(prob_score BETWEEN 1 AND 5),
+    probabilities TEXT NOT NULL,
+    measurements INTEGER NOT NULL,
+    out_count INTEGER NOT NULL,
+    anomaly_count INTEGER NOT NULL,
+    forecast TEXT NOT NULL,
+    explanation TEXT NOT NULL,
+    recommendation TEXT NOT NULL,
+    overdue INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_history_equipment
+ON ai_analysis_history(equipment_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS anomalies (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     equipment_id  INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
@@ -588,6 +610,76 @@ class Database:
                      before=f"{eq['code']} · {eq['name']} · {eq['site']}")
 
     # -------------------------------------------------------- телеметрия
+    def save_ai_analysis(self, eid, result):
+        """Save a successful AI analysis for permitted equipment."""
+        self.require("diagnostics.run")
+        self._require_scope(eid)
+
+        if not result.get("ok"):
+            raise ValueError("AI analysis was not successful")
+
+        import json
+
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT INTO ai_analysis_history (
+                    equipment_id, created_at, risk_level,
+                    prob_score, probabilities, measurements,
+                    out_count, anomaly_count, forecast,
+                    explanation, recommendation, overdue
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    datetime.now().isoformat(timespec="seconds"),
+                    result["level"],
+                    result["prob_score"],
+                    json.dumps(result["proba"]),
+                    result["n"],
+                    result["out_count"],
+                    len(result["anomaly_idx"]),
+                    json.dumps(result["forecast"], ensure_ascii=False),
+                    json.dumps(result["explanation"], ensure_ascii=False),
+                    result["recommendation"],
+                    int(result["overdue"])
+                )
+            )
+
+        return cursor.lastrowid
+
+    def get_ai_history(self, eid, limit=50):
+        """Return AI analysis history within the user's access scope."""
+        self.require("telemetry.read")
+        self._require_scope(eid)
+
+        import json
+
+        limit = max(1, min(int(limit), 500))
+
+        rows = self.conn.execute(
+            """
+            SELECT *
+            FROM ai_analysis_history
+            WHERE equipment_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (eid, limit)
+        ).fetchall()
+
+        history = []
+
+        for row in rows:
+            item = dict(row)
+
+            for field in ("probabilities", "forecast", "explanation"):
+                item[field] = json.loads(item[field])
+
+            history.append(item)
+
+        return history
+
     def get_telemetry(self, eid: int, limit=48):
         if not self.can("telemetry.read") or not self.in_scope(eid):
             return []

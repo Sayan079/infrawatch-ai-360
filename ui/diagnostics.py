@@ -96,6 +96,13 @@ class DiagnosticsPage(PageBase):
         run = make_button("ЖИ талдауын іске қосу", "primary", self.run_analysis)
         run.setVisible(self.db.can("diagnostics.run"))
         row.addWidget(run)
+
+        history = make_button(
+            "ЖИ талдау тарихы",
+            on_click=self.show_ai_history
+        )
+        history.setVisible(self.db.can("telemetry.read"))
+        row.addWidget(history)
         measure = make_button("Өлшем қосу", on_click=self.add_measurement)
         measure.setVisible(self.db.can("telemetry.add"))
         row.addWidget(measure)
@@ -391,6 +398,10 @@ class DiagnosticsPage(PageBase):
         eq = self._equipment()
         if eq is None:
             return
+        if not self.db.can("diagnostics.run"):
+            show_error(self, "Бұл әрекетке рұқсат жоқ.")
+            return
+
         self._analyze()
         res = self.result
         if not res["ok"]:
@@ -398,6 +409,14 @@ class DiagnosticsPage(PageBase):
             return
         text = (f"{eq['code']} · {eq['name']}\n\nЖИ бағасы: {res['level']} "
                 f"(ұсынылған P = {res['prob_score']})\n{res['recommendation']}")
+        try:
+            history_id = self.db.save_ai_analysis(eq["id"], res)
+        except ValueError as error:
+            show_error(self, str(error))
+            return
+
+        text += f"\n\nТалдау тарихқа сақталды. ID: {history_id}"
+
         last = res["last_out"]
         if last and self.db.can("diagnostics.run") and self.db.add_anomaly(eq["id"], last["sign"], last["change"],
                                         res["level"], last["ts"]):
@@ -405,6 +424,138 @@ class DiagnosticsPage(PageBase):
             self.changed.emit()
             self.refresh()
         show_info(self, text, "ЖИ талдауы")
+
+    def show_ai_history(self):
+        """Show saved AI analyses for selected equipment."""
+        eq = self._equipment()
+
+        if eq is None:
+            show_error(self, "Алдымен жабдықты таңдаңыз.")
+            return
+
+        try:
+            records = self.db.get_ai_history(eq["id"])
+        except ValueError as error:
+            show_error(self, str(error))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("ЖИ талдау тарихы")
+        dialog.resize(1000, 700)
+
+        layout = QVBoxLayout(dialog)
+
+        layout.addWidget(label(
+            f"{eq['code']} · {eq['name']}",
+            "FieldLabel"
+        ))
+
+        layout.addWidget(label(
+            f"Көрсетілген талдаулар саны: {len(records)}",
+            "Muted"
+        ))
+
+        table = QTableWidget(len(records), 6)
+
+        table.setHorizontalHeaderLabels([
+            "ID", "Күні және уақыты",
+            "Қауіп деңгейі", "P",
+            "Өлшемдер", "Ауытқулар"
+        ])
+
+        table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+
+        table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+
+        for row, record in enumerate(records):
+            values = [
+                record["id"],
+                record["created_at"].replace("T", " "),
+                record["risk_level"],
+                record["prob_score"],
+                record["measurements"],
+                record["out_count"]
+            ]
+
+            for column, value in enumerate(values):
+                table.setItem(
+                    row, column,
+                    QTableWidgetItem(str(value))
+                )
+
+        layout.addWidget(table, 1)
+
+        from PySide6.QtWidgets import QTextEdit
+
+        details = QTextEdit()
+        details.setReadOnly(True)
+
+        def show_details():
+            row = table.currentRow()
+
+            if row < 0:
+                return
+
+            record = records[row]
+
+            lines = [
+                "ЖИ ТАЛДАУ НӘТИЖЕСІ",
+                "",
+                f"Қауіп деңгейі: {record['risk_level']}",
+                f"Ұсынылған P: {record['prob_score']}",
+                f"Өлшемдер саны: {record['measurements']}",
+                f"Күмәнді нүктелер: {record['anomaly_count']}",
+                "",
+                "КҮЙ КЛАСЫНЫҢ ЫҚТИМАЛДЫҒЫ"
+            ]
+
+            for level, p in zip(
+                LEVELS, record["probabilities"]
+            ):
+                lines.append(f"{level}: {p * 100:.1f}%")
+
+            lines.extend([
+                "",
+                "БОЛЖАМ",
+                *record["forecast"],
+                "",
+                "ҰСЫНЫС",
+                record["recommendation"],
+                "",
+                "ТҮСІНДІРМЕ",
+                *record["explanation"]
+            ])
+
+            details.setPlainText("\n".join(lines))
+
+        table.itemSelectionChanged.connect(show_details)
+
+        if records:
+            table.selectRow(0)
+            show_details()
+        else:
+            details.setPlainText(
+                "Талдау тарихы әзірге бос. "
+                "ЖИ талдауын іске қосыңыз."
+            )
+
+        layout.addWidget(details, 2)
+
+        close_button = QPushButton("Жабу")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+
+        dialog.exec()
 
     def apply_ai_score(self):
         """Инженер подтверждает оценку ИИ — она сохраняется как P в матрице рисков."""
