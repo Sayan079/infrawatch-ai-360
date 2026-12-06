@@ -1,0 +1,12 @@
+services:
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: infrawatch-ai-360:local
+    container_name: infrawatch-ai-360-tests
+    environment:
+      QT_QPA_PLATFORM: offscreen
+      MPLBACKEND: Agg
+      PYTHONUNBUFFERED: "1"
+    restart: "no"
