@@ -465,7 +465,8 @@ class Database:
 
     # ------------------------------------------------------ оборудование
     def list_equipment(self, search="", site="", type_="", status="", risk="",
-                       include_archived=False):
+                       include_archived=False, maintenance="",
+                       sort_by="id", descending=False):
         """Список оборудования в области доступа пользователя, с поиском и фильтрами."""
         if not self.can("equipment.read"):
             return []
@@ -485,8 +486,59 @@ class Database:
         if needle:
             rows = [r for r in rows if any(
                 needle in str(r[col]).casefold()
-                for col in ("code", "name", "site", "type", "serial"))]
-        return rows
+                for col in (
+                    "code", "name", "site", "type",
+                    "serial", "manufacturer", "model",
+                    "responsible", "note"
+                ))]
+        today = date.today().isoformat()
+        soon = (date.today() + timedelta(days=7)).isoformat()
+
+        if maintenance == "overdue":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and r["next_service"] < today
+            ]
+        elif maintenance == "upcoming":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and today <= r["next_service"] <= soon
+            ]
+        elif maintenance == "scheduled":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and r["next_service"] > soon
+            ]
+        elif maintenance == "unscheduled":
+            rows = [
+                r for r in rows
+                if not r["next_service"]
+            ]
+
+        sort_keys = {
+            "id": lambda r: r["id"],
+            "code": lambda r: r["code"].casefold(),
+            "name": lambda r: r["name"].casefold(),
+            "site": lambda r: r["site"].casefold(),
+            "status": lambda r: (
+                "Архив" if r["archived"] else r["status"]
+            ).casefold(),
+            "risk": lambda r: r["prob"] * r["impact"],
+            "last_service": lambda r: r["last_service"] or "",
+            "next_service": lambda r: r["next_service"] or ""
+        }
+
+        if sort_by not in sort_keys:
+            raise ValueError("Unsupported equipment sort field")
+
+        return sorted(
+            rows,
+            key=sort_keys[sort_by],
+            reverse=descending
+        )
 
     def get_equipment(self, eid):
         """Запись оборудования или None, если её нет или она вне области доступа."""

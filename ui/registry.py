@@ -89,6 +89,10 @@ class ListView(PageBase):
                          "Нысандар мен техникалық деректерді бір жерден қарау")
         self.db = db
         self.page = page
+
+        self.sort_by = "id"
+        self.descending = False
+        self.sort_column = -1
         if db.can("equipment.create"):
             self.actions.addWidget(make_button("Импорттау", on_click=self.import_excel))
         if db.can("reports.export"):
@@ -102,7 +106,7 @@ class ListView(PageBase):
         row = QHBoxLayout()
         row.setSpacing(10)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Кодын немесе атауын іздеу")
+        self.search.setPlaceholderText("Код, атау, өндіруші, үлгі...")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.refresh_table)
         row.addWidget(self.search, 2)
@@ -118,6 +122,35 @@ class ListView(PageBase):
         row.addWidget(self.archived)
         row.addWidget(make_button("Тазалау", "link", self.reset_filters))
         filters.box.addLayout(row)
+
+        extra = QHBoxLayout()
+        extra.setSpacing(10)
+
+        extra.addWidget(label("Қызмет көрсету:", "FieldLabel"))
+
+        self.maintenance = QComboBox()
+
+        for title, value in (
+            ("Барлығы", ""),
+            ("Мерзімі өткен", "overdue"),
+            ("Алдағы 7 күн", "upcoming"),
+            ("Кейін жоспарланған", "scheduled"),
+            ("Жоспарланбаған", "unscheduled")
+        ):
+            self.maintenance.addItem(title, value)
+
+        self.maintenance.currentIndexChanged.connect(
+            self.refresh_table
+        )
+
+        extra.addWidget(self.maintenance)
+
+        extra.addWidget(label(
+            "Сұрыптау үшін баған атауын басыңыз.",
+            "Muted"
+        ), 1)
+
+        filters.box.addLayout(extra)
         self.body.addWidget(filters)
 
         # --- таблица
@@ -128,10 +161,15 @@ class ListView(PageBase):
         head.addWidget(self.counter)
         card.box.addLayout(head)
         self.table = make_table(
-            ["КОД", "ЖАБДЫҚ АТАУЫ", "НЫСАН", "КҮЙІ", "ҚАУІП", "СОҢҒЫ ТО", "КЕЛЕСІ ТО"],
+            ["КОД", "ЖАБДЫҚ АТАУЫ", "НЫСАН", "КҮЙІ", "ҚАУІП", "СОҢҒЫ ТО", "КЕЛЕСІ ТО", "R"],
             fixed={3: 150, 4: 120})
         self.table.setCursor(Qt.CursorShape.PointingHandCursor)
         self.table.cellClicked.connect(self.open_row)
+
+        header = self.table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self.sort_equipment)
+        header.setSortIndicatorShown(False)
         card.box.addWidget(self.table)
         self.empty = label("Сүзгіге сәйкес жабдық табылмады", "Muted")
         card.box.addWidget(self.empty)
@@ -167,6 +205,13 @@ class ListView(PageBase):
             combo.setCurrentIndex(0)
         self.archived.setChecked(False)
 
+        self.maintenance.setCurrentIndex(0)
+        self.sort_by = "id"
+        self.descending = False
+        self.sort_column = -1
+        self.table.horizontalHeader().setSortIndicatorShown(False)
+        self.refresh_table()
+
     def current_rows(self):
         """Строки с учётом поиска и фильтров (они же уходят в экспорт)."""
         return self.db.list_equipment(
@@ -176,7 +221,40 @@ class ListView(PageBase):
             status=self.status.currentData() or "",
             risk=self.risk.currentData() or "",
             include_archived=self.archived.isChecked(),
+
+            maintenance=self.maintenance.currentData() or "",
+            sort_by=self.sort_by,
+            descending=self.descending,
         )
+
+    def sort_equipment(self, column):
+        fields = (
+            "code", "name", "site", "status",
+            "risk", "last_service", "next_service", "risk"
+        )
+
+        if not 0 <= column < len(fields):
+            return
+
+        if self.sort_column == column:
+            self.descending = not self.descending
+        else:
+            self.descending = column in (4, 7)
+
+        self.sort_column = column
+        self.sort_by = fields[column]
+
+        header = self.table.horizontalHeader()
+
+        header.setSortIndicator(
+            column,
+            Qt.SortOrder.DescendingOrder
+            if self.descending
+            else Qt.SortOrder.AscendingOrder
+        )
+
+        header.setSortIndicatorShown(True)
+        self.refresh_table()
 
     def refresh_table(self):
         rows = self.current_rows()
@@ -192,6 +270,11 @@ class ListView(PageBase):
             self.table.setCellWidget(i, 4, badge_cell(e["risk_level"], RISK_STYLE))
             self.table.setItem(i, 5, table_item(to_display(e["last_service"])))
             self.table.setItem(i, 6, table_item(to_display(e["next_service"])))
+
+            self.table.setItem(
+                i, 7,
+                table_item(str(e["prob"] * e["impact"]), bold=True)
+            )
         fit_table_height(self.table)
         self.table.setVisible(bool(rows))
         self.empty.setVisible(not rows)
