@@ -223,6 +223,14 @@ class UsersPage(PageBase):
         if db.can("settings.manage"):
             self.actions.addWidget(make_button("Баптаулар", on_click=self.open_settings))
             self.actions.addWidget(make_button("Резервтік көшірме", on_click=self.backup))
+            self.actions.addWidget(make_button(
+                "Көшірмені тексеру",
+                on_click=self.check_backup
+            ))
+            self.actions.addWidget(make_button(
+                "Қалпына келтіру",
+                on_click=self.restore_database
+            ))
         if db.can("users.read") and db.can("reports.export"):
             self.actions.addWidget(make_button("Экспорт", on_click=self.export_users))
         if db.can("users.manage"):
@@ -537,6 +545,87 @@ class UsersPage(PageBase):
                                               "infrawatch_backup.db", "SQLite (*.db)")
         if path and self._run(self.db.backup, path):
             show_info(self, f"Резервтік көшірме сақталды:\n{path}")
+
+    def check_backup(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Резервтік көшірмені тексеру",
+            "",
+            "SQLite (*.db *.sqlite *.sqlite3)"
+        )
+
+        if not path:
+            return
+
+        try:
+            info = self.db.validate_backup(path)
+        except (ValueError, OSError) as error:
+            show_error(self, str(error))
+            return
+
+        records = info["records"]
+
+        text = (
+            "Резервтік көшірме жарамды.\\n\\n"
+            f"Файл: {info['path']}\n"
+            f"Көлемі: {info['size_bytes'] / 1024:.1f} KB\n"
+            f"Күні: {info['modified_at']}\n"
+            f"Кестелер: {info['tables']}\n\n"
+            f"Жабдықтар: {records['equipment']}\n"
+            f"Пайдаланушылар: {records['users']}\n"
+            f"Телеметрия: {records['telemetry']}\n"
+            f"Тапсырмалар: {records['tasks']}\n"
+            f"ЖИ талдаулары: {records['ai_analysis_history']}"
+        )
+
+        show_info(self, text, "Көшірмені тексеру")
+
+    def restore_database(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Деректер қорын қалпына келтіру",
+            "",
+            "SQLite (*.db *.sqlite *.sqlite3)"
+        )
+
+        if not path:
+            return
+
+        try:
+            info = self.db.validate_backup(path)
+        except (ValueError, OSError) as error:
+            show_error(self, str(error))
+            return
+
+        if not confirm(
+            self,
+            "Ағымдағы деректер таңдалған көшірмемен "
+            "алмастырылады.\\n"
+            "Алдымен қауіпсіздік көшірмесі жасалады.\\n"
+            "Қалпына келтіруден кейін қайта кіру қажет.\\n\\n"
+            f"Файл: {info['path']}\\n\\n"
+            "Жалғастыру керек пе?",
+            "Деректер қорын қалпына келтіру"
+        ):
+            return
+
+        window = self.window()
+
+        if not callable(getattr(window, "logout", None)):
+            show_error(
+                self,
+                "Қауіпсіз қайта кіру механизмі қолжетімсіз."
+            )
+            return
+
+        try:
+            result = self.db.restore_backup(path)
+        except (ValueError, OSError) as error:
+            show_error(self, str(error))
+            return
+
+        # Close the previous window and require a new login.
+        window.logout()
 
     def _export(self, permission, title, headers, rows, filename):
         try:

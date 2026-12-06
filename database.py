@@ -1031,15 +1031,263 @@ class Database:
                              before=str(old), after=str(int(value)))
         self.conn.commit()
 
-    def backup(self, path):
-        """Резервная копия базы (SQLite backup API)."""
-        self.require("settings.manage", "backup")
-        target = sqlite3.connect(path)
+    def validate_backup(self, path):
+        """Validate SQLite integrity and application schema."""
+        self.require("settings.manage", "backup.validate")
+
+        from pathlib import Path
+
+        source = Path(path).expanduser().resolve()
+
+        if not source.is_file():
+            raise ValueError("Резервтік көшірме табылмады.")
+
+        required_tables = {
+            "equipment",
+            "telemetry",
+            "anomalies",
+            "tasks",
+            "users",
+            "settings",
+            "audit_log",
+            "user_sites",
+            "user_equipment",
+            "email_codes",
+            "password_resets"
+        }
+
+        connection = None
+
         try:
-            self.conn.backup(target)
+            connection = sqlite3.connect(
+                source.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            integrity = connection.execute(
+                "PRAGMA integrity_check"
+            ).fetchall()
+
+            if integrity != [("ok",)]:
+                raise ValueError(
+                    "Деректер қорының тұтастығы бұзылған."
+                )
+
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table'"
+                )
+            }
+
+            missing = required_tables - tables
+
+            if missing:
+                raise ValueError(
+                    "Қажетті кестелер жоқ: "
+                    + ", ".join(sorted(missing))
+                )
+
+            violations = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+
+            if violations:
+                raise ValueError(
+                    "Деректер байланысының тұтастығы бұзылған."
+                )
+
+            counts = {}
+
+            for table in (
+                "equipment",
+                "users",
+                "telemetry",
+                "tasks",
+                "ai_analysis_history"
+            ):
+                counts[table] = (
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table}"
+                    ).fetchone()[0]
+                    if table in tables else 0
+                )
+
+            return {
+                "valid": True,
+                "path": str(source),
+                "size_bytes": source.stat().st_size,
+                "modified_at": datetime.fromtimestamp(
+                    source.stat().st_mtime
+                ).isoformat(timespec="seconds"),
+                "tables": len(tables),
+                "records": counts
+            }
+
+        except sqlite3.Error as error:
+            raise ValueError(
+                f"SQLite көшірмесін оқу мүмкін емес: {error}"
+            ) from error
+
         finally:
-            target.close()
-        self.add_log(None, "backup", "Резервтік көшірме жасалды", path, entity="system")
+            if connection is not None:
+                connection.close()
+
+    def backup(self, path):
+        """Create a private, non-overwriting SQLite backup."""
+        self.require("settings.manage", "backup")
+
+        import os
+        from pathlib import Path
+
+        destination = Path(path).expanduser().resolve()
+
+        if self.path != ":memory:":
+            current = Path(self.path).expanduser().resolve()
+
+            if destination == current:
+                raise ValueError(
+                    "Ағымдағы деректер қорын алмастыруға болмайды."
+                )
+
+        try:
+            fd = os.open(
+                destination,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600
+            )
+            os.close(fd)
+        except FileExistsError as error:
+            raise ValueError(
+                "Бұл файл бар. Басқа атауды таңдаңыз."
+            ) from error
+
+        try:
+            target = sqlite3.connect(str(destination))
+
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+
+            self.validate_backup(str(destination))
+
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+
+        self.add_log(
+            None,
+            "backup",
+            "Резервтік көшірме жасалды",
+            str(destination),
+            entity="system"
+        )
+
+    def restore_backup(self, path):
+        """Restore a validated backup and invalidate the session."""
+        self.require("settings.manage", "backup.restore")
+
+        from pathlib import Path
+        from uuid import uuid4
+
+        if self.path == ":memory:":
+            raise ValueError(
+                "Уақытша деректер қорын қалпына келтіру мүмкін емес."
+            )
+
+        source = Path(path).expanduser().resolve()
+        current = Path(self.path).expanduser().resolve()
+
+        if source == current or (
+            source.exists() and current.exists()
+            and source.samefile(current)
+        ):
+            raise ValueError(
+                "Ағымдағы деректер қорын таңдауға болмайды."
+            )
+
+        self.validate_backup(str(source))
+
+        folder = current.parent / "backups"
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        safety = folder / (
+            f"before_restore_{stamp}_{uuid4().hex[:8]}.db"
+        )
+
+        self.conn.commit()
+        self.backup(str(safety))
+        safety.chmod(0o600)
+        self.validate_backup(str(safety))
+
+        try:
+            incoming = sqlite3.connect(
+                source.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            try:
+                incoming.backup(self.conn)
+            finally:
+                incoming.close()
+
+            self.conn.executescript(SCHEMA)
+            self._migrate()
+
+            integrity = self.conn.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()[0]
+
+            if integrity != "ok":
+                raise ValueError(
+                    "Қалпына келтірілген база зақымдалған."
+                )
+
+            if self.conn.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchone():
+                raise ValueError(
+                    "Деректер байланысы бұзылған."
+                )
+
+            self.conn.commit()
+
+        except Exception as error:
+            self.conn.rollback()
+
+            rollback = sqlite3.connect(
+                safety.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            try:
+                rollback.backup(self.conn)
+            finally:
+                rollback.close()
+
+            raise ValueError(
+                f"Қалпына келтіру қатесі: {error}"
+            ) from error
+
+        self.session = None
+        self.pending_login = None
+
+        self.add_log(
+            None,
+            "restore",
+            "Деректер қоры қалпына келтірілді",
+            str(source),
+            entity="system"
+        )
+
+        return {
+            "restored": True,
+            "source": str(source),
+            "safety_backup": str(safety)
+        }
 
     def _user_row(self, uid):
         return self.conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
