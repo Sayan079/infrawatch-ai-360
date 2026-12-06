@@ -16,6 +16,9 @@ from auth import (
     password_problem, verify_password,
 )
 import mailer
+from app_logging import get_logger
+
+logger = get_logger("database")
 from decision import risk_level, risk_score
 
 SYSTEM_USER = "Жүйе"                 # автор записей журнала без вошедшего пользователя
@@ -86,6 +89,28 @@ CREATE TABLE IF NOT EXISTS telemetry (
     pressure      REAL NOT NULL,
     temperature   REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_analysis_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipment_id INTEGER NOT NULL
+        REFERENCES equipment(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    prob_score INTEGER NOT NULL
+        CHECK(prob_score BETWEEN 1 AND 5),
+    probabilities TEXT NOT NULL,
+    measurements INTEGER NOT NULL,
+    out_count INTEGER NOT NULL,
+    anomaly_count INTEGER NOT NULL,
+    forecast TEXT NOT NULL,
+    explanation TEXT NOT NULL,
+    recommendation TEXT NOT NULL,
+    overdue INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_history_equipment
+ON ai_analysis_history(equipment_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS anomalies (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     equipment_id  INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
@@ -440,7 +465,8 @@ class Database:
 
     # ------------------------------------------------------ оборудование
     def list_equipment(self, search="", site="", type_="", status="", risk="",
-                       include_archived=False):
+                       include_archived=False, maintenance="",
+                       sort_by="id", descending=False):
         """Список оборудования в области доступа пользователя, с поиском и фильтрами."""
         if not self.can("equipment.read"):
             return []
@@ -460,8 +486,59 @@ class Database:
         if needle:
             rows = [r for r in rows if any(
                 needle in str(r[col]).casefold()
-                for col in ("code", "name", "site", "type", "serial"))]
-        return rows
+                for col in (
+                    "code", "name", "site", "type",
+                    "serial", "manufacturer", "model",
+                    "responsible", "note"
+                ))]
+        today = date.today().isoformat()
+        soon = (date.today() + timedelta(days=7)).isoformat()
+
+        if maintenance == "overdue":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and r["next_service"] < today
+            ]
+        elif maintenance == "upcoming":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and today <= r["next_service"] <= soon
+            ]
+        elif maintenance == "scheduled":
+            rows = [
+                r for r in rows
+                if r["next_service"]
+                and r["next_service"] > soon
+            ]
+        elif maintenance == "unscheduled":
+            rows = [
+                r for r in rows
+                if not r["next_service"]
+            ]
+
+        sort_keys = {
+            "id": lambda r: r["id"],
+            "code": lambda r: r["code"].casefold(),
+            "name": lambda r: r["name"].casefold(),
+            "site": lambda r: r["site"].casefold(),
+            "status": lambda r: (
+                "Архив" if r["archived"] else r["status"]
+            ).casefold(),
+            "risk": lambda r: r["prob"] * r["impact"],
+            "last_service": lambda r: r["last_service"] or "",
+            "next_service": lambda r: r["next_service"] or ""
+        }
+
+        if sort_by not in sort_keys:
+            raise ValueError("Unsupported equipment sort field")
+
+        return sorted(
+            rows,
+            key=sort_keys[sort_by],
+            reverse=descending
+        )
 
     def get_equipment(self, eid):
         """Запись оборудования или None, если её нет или она вне области доступа."""
@@ -588,6 +665,146 @@ class Database:
                      before=f"{eq['code']} · {eq['name']} · {eq['site']}")
 
     # -------------------------------------------------------- телеметрия
+    def save_ai_analysis(self, eid, result):
+        """Save a successful AI analysis for permitted equipment."""
+        self.require("diagnostics.run")
+        self._require_scope(eid)
+
+        if not result.get("ok"):
+            raise ValueError("AI analysis was not successful")
+
+        import json
+
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT INTO ai_analysis_history (
+                    equipment_id, created_at, risk_level,
+                    prob_score, probabilities, measurements,
+                    out_count, anomaly_count, forecast,
+                    explanation, recommendation, overdue
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    datetime.now().isoformat(timespec="seconds"),
+                    result["level"],
+                    result["prob_score"],
+                    json.dumps(result["proba"]),
+                    result["n"],
+                    result["out_count"],
+                    len(result["anomaly_idx"]),
+                    json.dumps(result["forecast"], ensure_ascii=False),
+                    json.dumps(result["explanation"], ensure_ascii=False),
+                    result["recommendation"],
+                    int(result["overdue"])
+                )
+            )
+
+        logger.info(
+            "AI analysis saved | equipment_id=%s | analysis_id=%s",
+            eid, cursor.lastrowid
+        )
+
+        return cursor.lastrowid
+
+    def get_ai_dashboard_stats(self):
+        """Return scoped AI analytics for the dashboard."""
+        empty = {
+            "total": 0,
+            "analyzed": 0,
+            "average_score": 0.0,
+            "recent": [],
+            "trend": []
+        }
+
+        if not self.can("telemetry.read"):
+            return empty
+
+        ids = [e["id"] for e in self.list_equipment()]
+
+        if not ids:
+            return empty
+
+        placeholders = ",".join("?" for _ in ids)
+
+        rows = self.conn.execute(
+            f"""
+            SELECT h.*, e.code, e.name
+            FROM ai_analysis_history h
+            JOIN equipment e ON e.id = h.equipment_id
+            WHERE h.equipment_id IN ({placeholders})
+            ORDER BY h.id DESC
+            """,
+            ids
+        ).fetchall()
+
+        latest = {}
+        daily = {}
+
+        for row in rows:
+            latest.setdefault(
+                row["equipment_id"], row["prob_score"]
+            )
+
+            day = row["created_at"][:10]
+
+            daily.setdefault(day, []).append(
+                row["prob_score"]
+            )
+
+        trend = [
+            {
+                "date": day,
+                "score": round(
+                    sum(daily[day]) / len(daily[day]), 2
+                )
+            }
+            for day in sorted(daily)[-14:]
+        ]
+
+        return {
+            "total": len(rows),
+            "analyzed": len(latest),
+            "average_score": round(
+                sum(latest.values()) / len(latest), 2
+            ) if latest else 0.0,
+            "recent": [dict(row) for row in rows[:6]],
+            "trend": trend
+        }
+
+    def get_ai_history(self, eid, limit=50):
+        """Return AI analysis history within the user's access scope."""
+        self.require("telemetry.read")
+        self._require_scope(eid)
+
+        import json
+
+        limit = max(1, min(int(limit), 500))
+
+        rows = self.conn.execute(
+            """
+            SELECT *
+            FROM ai_analysis_history
+            WHERE equipment_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (eid, limit)
+        ).fetchall()
+
+        history = []
+
+        for row in rows:
+            item = dict(row)
+
+            for field in ("probabilities", "forecast", "explanation"):
+                item[field] = json.loads(item[field])
+
+            history.append(item)
+
+        return history
+
     def get_telemetry(self, eid: int, limit=48):
         if not self.can("telemetry.read") or not self.in_scope(eid):
             return []
@@ -874,15 +1091,267 @@ class Database:
                              before=str(old), after=str(int(value)))
         self.conn.commit()
 
-    def backup(self, path):
-        """Резервная копия базы (SQLite backup API)."""
-        self.require("settings.manage", "backup")
-        target = sqlite3.connect(path)
+    def validate_backup(self, path):
+        """Validate SQLite integrity and application schema."""
+        self.require("settings.manage", "backup.validate")
+
+        from pathlib import Path
+
+        source = Path(path).expanduser().resolve()
+
+        if not source.is_file():
+            raise ValueError("Резервтік көшірме табылмады.")
+
+        required_tables = {
+            "equipment",
+            "telemetry",
+            "anomalies",
+            "tasks",
+            "users",
+            "settings",
+            "audit_log",
+            "user_sites",
+            "user_equipment",
+            "email_codes",
+            "password_resets"
+        }
+
+        connection = None
+
         try:
-            self.conn.backup(target)
+            connection = sqlite3.connect(
+                source.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            integrity = connection.execute(
+                "PRAGMA integrity_check"
+            ).fetchall()
+
+            if integrity != [("ok",)]:
+                raise ValueError(
+                    "Деректер қорының тұтастығы бұзылған."
+                )
+
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table'"
+                )
+            }
+
+            missing = required_tables - tables
+
+            if missing:
+                raise ValueError(
+                    "Қажетті кестелер жоқ: "
+                    + ", ".join(sorted(missing))
+                )
+
+            violations = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+
+            if violations:
+                raise ValueError(
+                    "Деректер байланысының тұтастығы бұзылған."
+                )
+
+            counts = {}
+
+            for table in (
+                "equipment",
+                "users",
+                "telemetry",
+                "tasks",
+                "ai_analysis_history"
+            ):
+                counts[table] = (
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table}"
+                    ).fetchone()[0]
+                    if table in tables else 0
+                )
+
+            return {
+                "valid": True,
+                "path": str(source),
+                "size_bytes": source.stat().st_size,
+                "modified_at": datetime.fromtimestamp(
+                    source.stat().st_mtime
+                ).isoformat(timespec="seconds"),
+                "tables": len(tables),
+                "records": counts
+            }
+
+        except sqlite3.Error as error:
+            raise ValueError(
+                f"SQLite көшірмесін оқу мүмкін емес: {error}"
+            ) from error
+
         finally:
-            target.close()
-        self.add_log(None, "backup", "Резервтік көшірме жасалды", path, entity="system")
+            if connection is not None:
+                connection.close()
+
+    def backup(self, path):
+        """Create a private, non-overwriting SQLite backup."""
+        self.require("settings.manage", "backup")
+
+        import os
+        from pathlib import Path
+
+        destination = Path(path).expanduser().resolve()
+
+        if self.path != ":memory:":
+            current = Path(self.path).expanduser().resolve()
+
+            if destination == current:
+                raise ValueError(
+                    "Ағымдағы деректер қорын алмастыруға болмайды."
+                )
+
+        try:
+            fd = os.open(
+                destination,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600
+            )
+            os.close(fd)
+        except FileExistsError as error:
+            raise ValueError(
+                "Бұл файл бар. Басқа атауды таңдаңыз."
+            ) from error
+
+        try:
+            target = sqlite3.connect(str(destination))
+
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+
+            self.validate_backup(str(destination))
+
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+
+        self.add_log(
+            None,
+            "backup",
+            "Резервтік көшірме жасалды",
+            str(destination),
+            entity="system"
+        )
+
+        logger.info("Database backup created")
+
+    def restore_backup(self, path):
+        """Restore a validated backup and invalidate the session."""
+        self.require("settings.manage", "backup.restore")
+
+        from pathlib import Path
+        from uuid import uuid4
+
+        if self.path == ":memory:":
+            raise ValueError(
+                "Уақытша деректер қорын қалпына келтіру мүмкін емес."
+            )
+
+        source = Path(path).expanduser().resolve()
+        current = Path(self.path).expanduser().resolve()
+
+        if source == current or (
+            source.exists() and current.exists()
+            and source.samefile(current)
+        ):
+            raise ValueError(
+                "Ағымдағы деректер қорын таңдауға болмайды."
+            )
+
+        self.validate_backup(str(source))
+
+        folder = current.parent / "backups"
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        safety = folder / (
+            f"before_restore_{stamp}_{uuid4().hex[:8]}.db"
+        )
+
+        self.conn.commit()
+        self.backup(str(safety))
+        safety.chmod(0o600)
+        self.validate_backup(str(safety))
+
+        try:
+            incoming = sqlite3.connect(
+                source.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            try:
+                incoming.backup(self.conn)
+            finally:
+                incoming.close()
+
+            self.conn.executescript(SCHEMA)
+            self._migrate()
+
+            integrity = self.conn.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()[0]
+
+            if integrity != "ok":
+                raise ValueError(
+                    "Қалпына келтірілген база зақымдалған."
+                )
+
+            if self.conn.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchone():
+                raise ValueError(
+                    "Деректер байланысы бұзылған."
+                )
+
+            self.conn.commit()
+
+        except Exception as error:
+            self.conn.rollback()
+
+            rollback = sqlite3.connect(
+                safety.as_uri() + "?mode=ro",
+                uri=True
+            )
+
+            try:
+                rollback.backup(self.conn)
+            finally:
+                rollback.close()
+
+            raise ValueError(
+                f"Қалпына келтіру қатесі: {error}"
+            ) from error
+
+        logger.info("Database recovery completed")
+
+        self.session = None
+        self.pending_login = None
+
+        self.add_log(
+            None,
+            "restore",
+            "Деректер қоры қалпына келтірілді",
+            str(source),
+            entity="system"
+        )
+
+        return {
+            "restored": True,
+            "source": str(source),
+            "safety_backup": str(safety)
+        }
 
     def _user_row(self, uid):
         return self.conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()

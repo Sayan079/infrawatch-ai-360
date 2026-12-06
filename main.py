@@ -7,7 +7,6 @@
 """
 import os
 import sys
-import traceback
 from datetime import date
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ai_engine import AIEngine
+from app_logging import setup_logging, get_logger
 from auth import PermissionDenied
 from database import Database
 from ui.dashboard import DashboardPage
@@ -30,6 +30,7 @@ from ui.widgets import label, make_button
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "infrawatch.db")
+logger = get_logger("main")
 
 NAV_ITEMS = [
     ("Бақылау тақтасы", "Инфрақұрылымды шолу"),
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"InfraWatch AI 360 · {name}")
 
     def logout(self):
+        logger.info("User session ended")
         self._logging_out = True
         self.close()
 
@@ -241,25 +243,30 @@ class MainWindow(QMainWindow):
 
 
 def handle_error(exc_type, exc, tb):
-    """Непредвиденная ошибка не закрывает программу: пишем её в журнал и показываем окно."""
+    """Log unexpected errors without exposing secret values."""
+
     if issubclass(exc_type, PermissionDenied):
+        logger.warning("Permission denied")
         QMessageBox.warning(None, "Рұқсат жоқ", str(exc))
         return
-    text = "".join(traceback.format_exception(exc_type, exc, tb))
-    sys.stderr.write(text)
-    try:
-        with open(os.path.join(BASE_DIR, "error.log"), "a", encoding="utf-8") as log:
-            log.write(f"\n[{date.today().isoformat()}]\n{text}")
-    except OSError:
-        pass
+
+    logger.error(
+        "Unexpected application error",
+        exc_info=(exc_type, exc, tb)
+    )
+
     if QApplication.instance() is not None:
         QMessageBox.critical(
-            None, "Қате",
-            f"Күтпеген қате орын алды:\n{exc}\n\nТолық мәлімет error.log файлына жазылды. "
-            "Қосымша жұмысын жалғастырады.")
+            None,
+            "Қате",
+            "Күтпеген қате орын алды.\\n\\n"
+            "Толық мәлімет logs/infrawatch.log файлына жазылды."
+        )
 
 
 def main():
+    setup_logging(BASE_DIR)
+    logger.info("Application started")
     sys.excepthook = handle_error
     app = QApplication(sys.argv)
     app.setApplicationName("InfraWatch AI 360")
@@ -267,6 +274,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     db = Database(DB_PATH)          # создаёт/мигрирует таблицы и тестовые записи
     ai = AIEngine()                 # обучает модель машинного обучения
+    logger.info("Database and AI engine initialized")
     state = {}
 
     def login():
@@ -291,10 +299,12 @@ def main():
         window.logged_out.connect(login)
         state["window"] = window
         window.show()
+        logger.info("User session started")
 
     login()
     code = app.exec() if state.get("window") else 0
     db.close()
+    logger.info("Application stopped")
     sys.exit(code)
 
 

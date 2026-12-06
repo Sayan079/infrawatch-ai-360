@@ -61,6 +61,82 @@ class DashboardPage(PageBase):
         self.empty = label("Ескертулер жоқ", "Muted")
         alerts_card.box.addWidget(self.empty)
         self.body.addWidget(alerts_card)
+
+        # Extended AI analytics
+        self.ai_section = QWidget()
+        ai_layout = QVBoxLayout(self.ai_section)
+        ai_layout.setContentsMargins(0, 0, 0, 0)
+        ai_layout.setSpacing(16)
+
+        ai_layout.addWidget(
+            label("ЖИ аналитикасы", "FieldLabel")
+        )
+
+        analytics = QHBoxLayout()
+        analytics.setSpacing(16)
+
+        self.card_ai_total = StatCard(
+            "ЖИ талдаулары", "#2563eb"
+        )
+        self.card_ai_equipment = StatCard(
+            "Талданған жабдық", "#7c3aed"
+        )
+        self.card_low_risk = StatCard(
+            "Төмен тәуекел үлесі", "#15865c"
+        )
+        self.card_ai_average = StatCard(
+            "Орташа ЖИ бағасы", "#d9730d"
+        )
+
+        for card in (
+            self.card_ai_total,
+            self.card_ai_equipment,
+            self.card_low_risk,
+            self.card_ai_average
+        ):
+            analytics.addWidget(card)
+
+        ai_layout.addLayout(analytics)
+
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+
+        trend_card = Card(
+            "ЖИ бағасының динамикасы",
+            "Соңғы 14 талдау күні бойынша орташа P"
+        )
+
+        self.ai_figure = Figure(
+            figsize=(8, 2.8),
+            tight_layout=True
+        )
+
+        self.ai_canvas = FigureCanvasQTAgg(
+            self.ai_figure
+        )
+        self.ai_canvas.setMinimumHeight(250)
+
+        trend_card.box.addWidget(self.ai_canvas)
+        ai_layout.addWidget(trend_card)
+
+        recent_card = Card("Соңғы ЖИ талдаулары")
+
+        self.ai_table = make_table([
+            "КҮНІ", "ЖАБДЫҚ", "ҚАУІП",
+            "P", "ӨЛШЕМДЕР", "АУЫТҚУЛАР"
+        ])
+
+        recent_card.box.addWidget(self.ai_table)
+
+        self.ai_empty = label(
+            "ЖИ талдаулары әлі жүргізілген жоқ.",
+            "Muted"
+        )
+
+        recent_card.box.addWidget(self.ai_empty)
+        ai_layout.addWidget(recent_card)
+
+        self.body.addWidget(self.ai_section)
         self.body.addStretch()
 
     # --------------------------------------------------------------
@@ -133,6 +209,141 @@ class DashboardPage(PageBase):
         fit_table_height(self.table)
         self.table.setVisible(bool(anomalies))
         self.empty.setVisible(not anomalies)
+
+        self._refresh_ai_analytics(equipment)
+
+    def _refresh_ai_analytics(self, equipment):
+        allowed = self.db.can("telemetry.read")
+        self.ai_section.setVisible(allowed)
+
+        if not allowed:
+            return
+
+        stats = self.db.get_ai_dashboard_stats()
+        total = len(equipment)
+
+        low_risk = sum(
+            1 for e in equipment
+            if e["risk_level"] == "Төмен"
+        )
+
+        low_share = low_risk / total * 100 if total else 0
+
+        self.card_ai_total.set(
+            stats["total"], "сақталған талдаулар"
+        )
+
+        self.card_ai_equipment.set(
+            f"{stats['analyzed']}/{total}",
+            "диагностика жүргізілді"
+        )
+
+        self.card_low_risk.set(
+            f"{low_share:.1f}%",
+            "тәуекел деңгейі төмен"
+        )
+
+        self.card_ai_average.set(
+            f"{stats['average_score']:.2f}"
+            if stats["analyzed"] else "—",
+            "соңғы талдаулар бойынша P"
+        )
+
+        self.ai_figure.clear()
+        ax = self.ai_figure.add_subplot(111)
+
+        trend = stats["trend"]
+
+        if trend:
+            days = [
+                to_display(row["date"])
+                for row in trend
+            ]
+
+            values = [
+                row["score"] for row in trend
+            ]
+
+            x = list(range(len(days)))
+
+            ax.plot(
+                x, values,
+                color="#7c3aed",
+                marker="o",
+                linewidth=2.3
+            )
+
+            ax.fill_between(
+                x, values, 1,
+                color="#7c3aed",
+                alpha=0.10
+            )
+
+            ax.set_xticks(x)
+            ax.set_xticklabels(
+                days, rotation=30, ha="right"
+            )
+
+            ax.set_ylim(1, 5.2)
+            ax.set_yticks([1, 2, 3, 4, 5])
+            ax.set_ylabel("P")
+            ax.grid(axis="y", alpha=0.2)
+
+            for spine in ("top", "right"):
+                ax.spines[spine].set_visible(False)
+
+        else:
+            ax.text(
+                0.5, 0.5,
+                "Талдау деректері жоқ",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                color="#64748b"
+            )
+            ax.set_axis_off()
+
+        self.ai_canvas.draw_idle()
+
+        recent = stats["recent"]
+        self.ai_table.setRowCount(len(recent))
+
+        for i, row in enumerate(recent):
+            self.ai_table.setItem(
+                i, 0,
+                table_item(
+                    row["created_at"].replace("T", " ")
+                )
+            )
+
+            self.ai_table.setItem(
+                i, 1,
+                table_item(
+                    f"{row['code']} · {row['name']}",
+                    bold=True
+                )
+            )
+
+            self.ai_table.setCellWidget(
+                i, 2,
+                badge_cell(
+                    row["risk_level"], RISK_STYLE
+                )
+            )
+
+            for col, field in (
+                (3, "prob_score"),
+                (4, "measurements"),
+                (5, "out_count")
+            ):
+                self.ai_table.setItem(
+                    i, col,
+                    table_item(str(row[field]))
+                )
+
+        fit_table_height(self.ai_table)
+        self.ai_table.setVisible(bool(recent))
+        self.ai_empty.setVisible(not recent)
 
     def _ack_cell(self, a):
         """Подтверждение получения предупреждения (Оператор, Инженер)."""
