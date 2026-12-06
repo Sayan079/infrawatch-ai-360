@@ -16,6 +16,9 @@ from auth import (
     password_problem, verify_password,
 )
 import mailer
+from app_logging import get_logger
+
+logger = get_logger("database")
 from decision import risk_level, risk_score
 
 SYSTEM_USER = "Жүйе"                 # автор записей журнала без вошедшего пользователя
@@ -646,6 +649,11 @@ class Database:
                 )
             )
 
+        logger.info(
+            "AI analysis saved | equipment_id=%s | analysis_id=%s",
+            eid, cursor.lastrowid
+        )
+
         return cursor.lastrowid
 
     def get_ai_dashboard_stats(self):
@@ -1184,6 +1192,8 @@ class Database:
             entity="system"
         )
 
+        logger.info("Database backup created")
+
     def restore_backup(self, path):
         """Restore a validated backup and invalidate the session."""
         self.require("settings.manage", "backup.restore")
@@ -1271,6 +1281,8 @@ class Database:
             raise ValueError(
                 f"Қалпына келтіру қатесі: {error}"
             ) from error
+
+        logger.info("Database recovery completed")
 
         self.session = None
         self.pending_login = None
